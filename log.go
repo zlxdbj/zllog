@@ -344,14 +344,22 @@ func createLogFileWriter(config *LogConfig) io.Writer {
 	// 日志文件路径
 	logFilePath := filepath.Join(config.LogDir, "app.log")
 
-	// 使用lumberjack进行日志轮转
-	return &lumberjack.Logger{
+	// 创建 lumberjack（处理按大小轮转和压缩）
+	lj := &lumberjack.Logger{
 		Filename:   logFilePath,
-		MaxSize:    config.MaxSize,    // MB
+		MaxSize:    config.MaxSize,    // MB，按大小轮转
 		MaxBackups: config.MaxBackups, // 保留历史文件数
 		MaxAge:     config.MaxAge,     // 天数
 		Compress:   config.Compress,   // 压缩
+		LocalTime:  true,              // 使用本地时间
 	}
+
+	// 如果启用按天轮转，包装 lumberjack 实现双策略
+	if config.EnableDailyRoll {
+		return newSizeAndTimeRollWriter(lj, logFilePath, config.Compress)
+	}
+
+	return lj
 }
 
 // createConsoleWriter 创建控制台输出writer
