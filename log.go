@@ -341,8 +341,12 @@ func createLogFileWriter(config *LogConfig) io.Writer {
 	// 确保日志目录存在
 	os.MkdirAll(config.LogDir, 0755)
 
-	// 日志文件路径
-	logFilePath := filepath.Join(config.LogDir, "app.log")
+	// 日志文件路径：使用 service_name 作为文件名
+	logFileName := config.ServiceName
+	if logFileName == "" {
+		logFileName = "app"
+	}
+	logFilePath := filepath.Join(config.LogDir, logFileName+".log")
 
 	// 创建 lumberjack（处理按大小轮转和压缩）
 	lj := &lumberjack.Logger{

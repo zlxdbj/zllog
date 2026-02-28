@@ -107,14 +107,15 @@ func (w *sizeAndTimeRollWriter) rotate(newDate string) {
 }
 
 // generateBackupName 生成备份文件名
+// 格式与 lumberjack 保持一致：{service}-2026-02-28T00-00-00.000.log.gz
 func (w *sizeAndTimeRollWriter) generateBackupName() string {
-	// 使用昨天的日期（因为是零点轮转）
-	yesterday := time.Now().Add(-24 * time.Hour).Format("20060102")
+	// 使用昨天的日期（因为是零点轮转），格式与 lumberjack 一致
+	yesterday := time.Now().Add(-24 * time.Hour).Format("2006-01-02")
 	base := w.filename[:len(w.filename)-4] // 去掉 .log
 	if w.compress {
-		return fmt.Sprintf("%s-%s.log.gz", base, yesterday)
+		return fmt.Sprintf("%s-%sT00-00-00.000.log.gz", base, yesterday)
 	}
-	return fmt.Sprintf("%s-%s.log", base, yesterday)
+	return fmt.Sprintf("%s-%sT00-00-00.000.log", base, yesterday)
 }
 
 // compressLogFile 压缩日志文件
