@@ -34,6 +34,8 @@ var (
 
 	// ✅ 全局 Logger 接口（支持自定义实现）
 	globalLoggerImpl Logger
+	// 保护 globalLoggerImpl 读写，避免运行时 SetLogger 与 getLogger 并发产生 data race
+	loggerImplMu sync.RWMutex
 
 	// ✅ 默认 Logger 实现的懒加载缓存（仅在未调用 InitLogger/SetLogger 时使用）
 	// 通过 sync.Once 保证只创建一次，避免 getLogger 每次分配短命对象（增加 GC 压力）
@@ -141,11 +143,15 @@ type Logger interface {
 //   // 注册自定义 Logger
 //   zllog.SetLogger(&MyLogger{})
 func SetLogger(logger Logger) {
+	loggerImplMu.Lock()
+	defer loggerImplMu.Unlock()
 	globalLoggerImpl = logger
 }
 
 // GetLogger 获取当前使用的 Logger 实现
 func GetLogger() Logger {
+	loggerImplMu.RLock()
+	defer loggerImplMu.RUnlock()
 	return globalLoggerImpl
 }
 
@@ -290,7 +296,9 @@ func InitLoggerWithConfig(config *LogConfig) error {
 			Logger()
 
 		// ✅ 创建默认的 ZerologLogger 实现
+		loggerImplMu.Lock()
 		globalLoggerImpl = NewZerologLogger(&globalLogger)
+		loggerImplMu.Unlock()
 
 		// 打印初始化成功信息
 		globalLogger.Info().
@@ -465,8 +473,11 @@ func GetOrCreateTraceID(ctx context.Context) string {
 // 避免每次日志调用都分配新的短命对象（增加 GC 压力）。
 func getLogger() Logger {
 	// 已设置自定义实现或已初始化，直接返回
-	if globalLoggerImpl != nil {
-		return globalLoggerImpl
+	loggerImplMu.RLock()
+	impl := globalLoggerImpl
+	loggerImplMu.RUnlock()
+	if impl != nil {
+		return impl
 	}
 	// 未初始化：首次调用时创建并缓存默认实现，后续复用同一实例
 	defaultLoggerImplOnce.Do(func() {

@@ -6,6 +6,7 @@ import (
 	"os"
 	"sync"
 	"testing"
+	"time"
 )
 
 // MockLogger 用于测试的 Mock 实现
@@ -256,5 +257,52 @@ func TestGetLoggerCachesDefaultImpl(t *testing.T) {
 		if results[i] != first {
 			t.Fatal("并发调用 getLogger 返回了不同实例，sync.Once 缓存失效")
 		}
+	}
+}
+
+// TestConcurrentGetSetLoggerNoPanic 验证并发读写 globalLoggerImpl 不会 panic 或死锁
+// 回归保护 P2：修复前 SetLogger 与 getLogger 并发（无锁）存在 data race
+// 注：完整 data race 检测需在支持 cgo 的环境运行 `go test -race`
+func TestConcurrentGetSetLoggerNoPanic(t *testing.T) {
+	origGlobal := globalLoggerImpl
+	defer func() {
+		loggerImplMu.Lock()
+		globalLoggerImpl = origGlobal
+		loggerImplMu.Unlock()
+	}()
+
+	mock := &MockLogger{}
+	SetLogger(mock)
+	ctx := context.Background()
+
+	var wg sync.WaitGroup
+	// 一组 goroutine 持续打日志（getLogger 读路径）
+	for i := 0; i < 6; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for j := 0; j < 300; j++ {
+				Info(ctx, "test", "concurrent log")
+			}
+		}()
+	}
+	// 一组 goroutine 持续 GetLogger/SetLogger（读+写路径）
+	for i := 0; i < 4; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for j := 0; j < 300; j++ {
+				_ = GetLogger()
+				SetLogger(mock)
+			}
+		}()
+	}
+
+	done := make(chan struct{})
+	go func() { wg.Wait(); close(done) }()
+	select {
+	case <-done:
+	case <-time.After(10 * time.Second):
+		t.Fatal("并发读写 globalLoggerImpl 超时，疑似死锁")
 	}
 }
