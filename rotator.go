@@ -5,7 +5,6 @@ import (
 	"fmt"
 	"io"
 	"os"
-	"strings"
 	"sync"
 	"time"
 
@@ -174,53 +173,57 @@ func (w *sizeAndTimeRollWriter) asyncCompress(backupName string) {
 }
 
 // generateBackupName 生成备份文件名
-// 格式与 lumberjack 保持一致：{service}-2026-02-28T00-00-00.000.log.gz
+// 格式参考 lumberjack：{service}-2026-02-28T00-00-00.000.log
+//
+// 注意：无论是否开启压缩，备份名统一以 .log 结尾；真正的 .gz 后缀由
+// compressLogFile 压缩成功后产生。此前在 compress=true 时此处预带 .gz，
+// 会导致 compressLogFile 走 .gz 分支提前返回，从而从不真正压缩。
 func (w *sizeAndTimeRollWriter) generateBackupName() string {
 	// 使用昨天的日期（因为是零点轮转），格式与 lumberjack 一致
 	yesterday := time.Now().Add(-24 * time.Hour).Format("2006-01-02")
 	base := w.filename[:len(w.filename)-4] // 去掉 .log
-	if w.compress {
-		return fmt.Sprintf("%s-%sT00-00-00.000.log.gz", base, yesterday)
-	}
 	return fmt.Sprintf("%s-%sT00-00-00.000.log", base, yesterday)
 }
 
-// compressLogFile 压缩日志文件
+// compressLogFile 将指定日志文件压缩为同名 .gz 文件，压缩成功后删除原文件
 func compressLogFile(filename string) {
-	// 如果已经是 .gz 文件，跳过
-	if strings.HasSuffix(filename, ".gz") {
-		// 需要压缩的是去掉 .gz 的文件
-		// 但我们的命名已经包含了 .gz，所以实际文件是去掉 .gz 的
-		srcFile := strings.TrimSuffix(filename, ".gz")
-		if _, err := os.Stat(srcFile); os.IsNotExist(err) {
-			// 源文件不存在，说明命名有问题，直接返回
-			return
-		}
-		filename = srcFile
-	}
-
 	src, err := os.Open(filename)
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "[zllog] 打开日志文件失败: %v\n", err)
 		return
 	}
-	defer src.Close()
+	defer src.Close() // 兜底关闭
 
 	dst, err := os.Create(filename + ".gz")
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "[zllog] 创建压缩文件失败: %v\n", err)
 		return
 	}
-	defer dst.Close()
+	defer dst.Close() // 兜底关闭
 
 	gz := gzip.NewWriter(dst)
-	defer gz.Close()
 
 	if _, err := io.Copy(gz, src); err != nil {
+		_ = gz.Close()
 		fmt.Fprintf(os.Stderr, "[zllog] 压缩日志文件失败: %v\n", err)
 		return
 	}
 
+	// 必须在删除原文件前显式关闭全部句柄：
+	// Windows 不允许删除正被进程打开的文件，若依赖 defer 在函数末尾才关闭，
+	// os.Remove 会静默失败，导致原文件残留。
+	if err := gz.Close(); err != nil {
+		fmt.Fprintf(os.Stderr, "[zllog] 关闭压缩写入器失败: %v\n", err)
+		return
+	}
+	if err := dst.Close(); err != nil {
+		fmt.Fprintf(os.Stderr, "[zllog] 关闭压缩文件失败: %v\n", err)
+		return
+	}
+	_ = src.Close()
+
 	// 压缩成功，删除原文件
-	os.Remove(filename)
+	if err := os.Remove(filename); err != nil {
+		fmt.Fprintf(os.Stderr, "[zllog] 删除原日志文件失败: %v\n", err)
+	}
 }

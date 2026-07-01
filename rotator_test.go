@@ -1,6 +1,8 @@
 package zllog
 
 import (
+	"compress/gzip"
+	"io"
 	"os"
 	"path/filepath"
 	"sync"
@@ -164,4 +166,96 @@ func TestCompressLogFileMissingNoPanic(t *testing.T) {
 	}()
 	// 文件不存在 → os.Open 失败分支：应打印日志并优雅返回，绝不 panic
 	compressLogFile(filepath.Join(t.TempDir(), "not-exist.log"))
+}
+
+// TestCompressLogFileActuallyCompresses 直接验证 compressLogFile 能把 .log 正确压缩为 .log.gz，
+// 且解压后内容与原文一致（compressLogFile 压缩逻辑本身的正确性）
+func TestCompressLogFileActuallyCompresses(t *testing.T) {
+	dir := t.TempDir()
+	srcName := filepath.Join(dir, "app-2026-06-30T00-00-00.000.log")
+	original := []byte("line1\nline2\n测试日志内容需被完整保留\n")
+	if err := os.WriteFile(srcName, original, 0644); err != nil {
+		t.Fatalf("写入源文件失败: %v", err)
+	}
+
+	compressLogFile(srcName)
+
+	// 1. 原文件应被删除
+	if _, err := os.Stat(srcName); !os.IsNotExist(err) {
+		t.Fatalf("压缩后原文件应被删除，但仍存在: %v", err)
+	}
+
+	// 2. 应生成 .log.gz，且为合法 gzip
+	f, err := os.Open(srcName + ".gz")
+	if err != nil {
+		t.Fatalf("未生成压缩文件: %v", err)
+	}
+	defer f.Close()
+
+	gz, err := gzip.NewReader(f)
+	if err != nil {
+		t.Fatalf("生成的文件不是合法 gzip: %v", err)
+	}
+	decompressed, err := io.ReadAll(gz)
+	gz.Close()
+	if err != nil {
+		t.Fatalf("解压读取失败: %v", err)
+	}
+
+	// 3. 解压内容应与原文一致
+	if string(decompressed) != string(original) {
+		t.Fatalf("解压内容与原文不一致:\ngot:  %q\nwant: %q", decompressed, original)
+	}
+}
+
+// TestRotateWithCompressProducesGzip 端到端验证：compress=true 时 rotate 应产生真正压缩的 .log.gz
+// 回归保护 P1：修复前 generateBackupName 预带 .gz 后缀，导致 compressLogFile 提前返回，
+// 备份文件名为 .log.gz 但内容未真正压缩（gzip.NewReader 会失败）。
+func TestRotateWithCompressProducesGzip(t *testing.T) {
+	w := newTestWriter(t, true) // compress=true
+	content := []byte("这是将要被轮转压缩的日志内容\n")
+	if err := os.WriteFile(w.filename, content, 0644); err != nil {
+		t.Fatalf("写入当前日志文件失败: %v", err)
+	}
+
+	// 手动触发轮转（包内可直接调用 rotate）
+	w.rotate("2099-12-31")
+
+	// 等待异步压缩完成
+	done := make(chan struct{})
+	go func() { w.compressWg.Wait(); close(done) }()
+	select {
+	case <-done:
+	case <-time.After(5 * time.Second):
+		t.Fatal("压缩任务未在超时内收敛")
+	}
+
+	// rotate 后应存在真正压缩的 .log.gz
+	matches, err := filepath.Glob(filepath.Join(filepath.Dir(w.filename), "*.log.gz"))
+	if err != nil {
+		t.Fatalf("Glob 失败: %v", err)
+	}
+	if len(matches) == 0 {
+		t.Fatal("rotate 后未生成任何 .log.gz 文件，压缩未执行")
+	}
+
+	// 验证匹配项是合法 gzip 且内容正确（修复前这里会因"名为.gz实则纯文本"而失败）
+	f, err := os.Open(matches[0])
+	if err != nil {
+		t.Fatalf("打开压缩文件失败: %v", err)
+	}
+	defer f.Close()
+
+	gz, err := gzip.NewReader(f)
+	if err != nil {
+		t.Fatalf("备份文件 %s 不是合法 gzip（这正是 P1 症状：名为 .gz 但未真正压缩）: %v", matches[0], err)
+	}
+	decompressed, err := io.ReadAll(gz)
+	gz.Close()
+	if err != nil {
+		t.Fatalf("解压失败: %v", err)
+	}
+	if string(decompressed) != string(content) {
+		t.Fatalf("解压内容与原文不一致:\ngot:  %q\nwant: %q", decompressed, content)
+	}
 }
