@@ -34,6 +34,15 @@ var (
 
 	// ✅ 全局 Logger 接口（支持自定义实现）
 	globalLoggerImpl Logger
+
+	// ✅ 默认 Logger 实现的懒加载缓存（仅在未调用 InitLogger/SetLogger 时使用）
+	// 通过 sync.Once 保证只创建一次，避免 getLogger 每次分配短命对象（增加 GC 压力）
+	defaultLoggerImpl     Logger
+	defaultLoggerImplOnce sync.Once
+
+	// ✅ 全局文件 writer（用于优雅关闭后台 goroutine 与文件句柄）
+	// 仅当文件 writer 实现 io.Closer 时保存（如 sizeAndTimeRollWriter / lumberjack.Logger）
+	fileWriter io.Closer
 )
 
 // ============================================================================
@@ -249,6 +258,12 @@ func InitLoggerWithConfig(config *LogConfig) error {
 		logFile := createLogFileWriter(config)
 		writers = append(writers, logFile)
 
+		// 保存文件 writer 的 Closer 引用，供 Close() 优雅关闭
+		// （sizeAndTimeRollWriter 与 lumberjack.Logger 均实现 io.Closer）
+		if closer, ok := logFile.(io.Closer); ok {
+			fileWriter = closer
+		}
+
 		// 控制台输出
 		if config.EnableConsole {
 			consoleWriter := createConsoleWriter(config)
@@ -316,6 +331,23 @@ func InitLoggerFromFile(filename string) error {
 		config := loader.parseLoggerConfig(v)
 		return InitLoggerWithConfig(config)
 	}
+}
+
+// Close 关闭日志系统，释放后台 goroutine（零点调度、压缩任务）与文件句柄
+// 多次调用安全（幂等）。建议在程序退出时调用，例如：
+//
+//	func main() {
+//	    zllog.InitLogger()
+//	    defer zllog.Close()
+//	    // ... 业务逻辑
+//	}
+func Close() error {
+	if fileWriter == nil {
+		return nil
+	}
+	err := fileWriter.Close()
+	fileWriter = nil
+	return err
 }
 
 // parseLevel 解析日志级别字符串
@@ -429,12 +461,18 @@ func GetOrCreateTraceID(ctx context.Context) string {
 // ============================================================================
 
 // getLogger 获取当前 logger 实现（如果未设置则使用默认实现）
+// 未调用 InitLogger/SetLogger 时，通过 sync.Once 懒加载并缓存一个默认 ZerologLogger，
+// 避免每次日志调用都分配新的短命对象（增加 GC 压力）。
 func getLogger() Logger {
-	if globalLoggerImpl == nil {
-		// 如果没有设置自定义实现，使用默认的 ZerologLogger
-		return NewZerologLogger(&globalLogger)
+	// 已设置自定义实现或已初始化，直接返回
+	if globalLoggerImpl != nil {
+		return globalLoggerImpl
 	}
-	return globalLoggerImpl
+	// 未初始化：首次调用时创建并缓存默认实现，后续复用同一实例
+	defaultLoggerImplOnce.Do(func() {
+		defaultLoggerImpl = NewZerologLogger(&globalLogger)
+	})
+	return defaultLoggerImpl
 }
 
 // Debug logs a message at DEBUG level

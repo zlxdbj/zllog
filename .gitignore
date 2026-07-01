@@ -34,3 +34,4 @@ Thumbs.db
 
 # Environment
 .env
+/docs/temp/

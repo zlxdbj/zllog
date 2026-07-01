@@ -209,3 +209,52 @@ func TestZerologLogger(t *testing.T) {
 	Debug(ctx, "test", "debug message")
 	Warn(ctx, "test", "warn message")
 }
+
+// TestGetLoggerCachesDefaultImpl 验证未初始化时 getLogger 懒加载并缓存默认实现：
+// 多次调用（含并发）必须返回同一个实例，而非每次新建短命对象（回归 #3）
+func TestGetLoggerCachesDefaultImpl(t *testing.T) {
+	// 保存并还原全局状态，避免影响其他测试
+	// 注意：sync.Once 含 noCopy 不可复制，无法保存还原；测试结束时无需还原它
+	// （其他测试要么走 InitLogger/SetLogger 设置 globalLoggerImpl，不依赖 Once 状态）
+	origGlobal := globalLoggerImpl
+	origDefault := defaultLoggerImpl
+	defer func() {
+		globalLoggerImpl = origGlobal
+		defaultLoggerImpl = origDefault
+	}()
+
+	// 模拟"未调用 InitLogger/SetLogger"的场景
+	globalLoggerImpl = nil
+	defaultLoggerImpl = nil
+	defaultLoggerImplOnce = sync.Once{}
+
+	first := getLogger()
+	if first == nil {
+		t.Fatal("getLogger 返回 nil")
+	}
+
+	// 串行多次调用必须返回同一实例
+	for i := 0; i < 10; i++ {
+		if getLogger() != first {
+			t.Fatal("getLogger 未缓存，多次调用返回了不同实例")
+		}
+	}
+
+	// 并发调用也必须返回同一实例
+	const n = 50
+	results := make([]Logger, n)
+	var wg sync.WaitGroup
+	for i := 0; i < n; i++ {
+		wg.Add(1)
+		go func(i int) {
+			defer wg.Done()
+			results[i] = getLogger()
+		}(i)
+	}
+	wg.Wait()
+	for i := 0; i < n; i++ {
+		if results[i] != first {
+			t.Fatal("并发调用 getLogger 返回了不同实例，sync.Once 缓存失效")
+		}
+	}
+}

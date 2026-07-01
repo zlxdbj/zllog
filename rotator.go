@@ -16,6 +16,10 @@ import (
 // 大小+时间双策略轮转器（参考 Logback SizeAndTimeBasedRollingPolicy）
 // ============================================================================
 
+// maxConcurrentCompress 限制异步压缩任务的最大并发数
+// 避免高频轮转场景下压缩 goroutine 无限堆积
+const maxConcurrentCompress = 1
+
 // sizeAndTimeRollWriter 同时支持按大小和按时间轮转
 // - 按大小：由 lumberjack 处理
 // - 按时间：零点精确触发
@@ -27,6 +31,13 @@ type sizeAndTimeRollWriter struct {
 
 	// 当前日期（用于检测跨天）
 	currentDate string
+
+	// 优雅关闭相关
+	stopCh      chan struct{}  // 关闭信号：close 后通知调度 goroutine 退出
+	closed      bool           // 防止重复关闭（由 mu 保护）
+	schedulerWg sync.WaitGroup // 跟踪零点调度 goroutine
+	compressSem chan struct{}  // 压缩并发信号量（容量 = maxConcurrentCompress）
+	compressWg  sync.WaitGroup // 跟踪所有进行中的压缩 goroutine
 }
 
 // newSizeAndTimeRollWriter 创建双策略轮转 writer
@@ -36,12 +47,37 @@ func newSizeAndTimeRollWriter(lj *lumberjack.Logger, filename string, compress b
 		filename:    filename,
 		compress:    compress,
 		currentDate: time.Now().Format("2006-01-02"),
+		stopCh:      make(chan struct{}),
+		compressSem: make(chan struct{}, maxConcurrentCompress),
 	}
 
 	// 启动后台 goroutine，在零点精确触发轮转
+	w.schedulerWg.Add(1)
 	go w.runMidnightScheduler()
 
 	return w
+}
+
+// Close 停止后台调度 goroutine，等待所有进行中的压缩任务完成，并关闭底层文件句柄
+// 多次调用安全（幂等）。建议在程序退出时调用（如 main 中 defer zllog.Close()）。
+func (w *sizeAndTimeRollWriter) Close() error {
+	w.mu.Lock()
+	if w.closed {
+		w.mu.Unlock()
+		return nil
+	}
+	w.closed = true
+	w.mu.Unlock()
+
+	// 1. 通知调度 goroutine 退出，并等待其结束
+	close(w.stopCh)
+	w.schedulerWg.Wait()
+
+	// 2. 等待所有进行中的压缩任务完成，避免压缩未结束就退出导致文件残留
+	w.compressWg.Wait()
+
+	// 3. 关闭底层 lumberjack 文件句柄
+	return w.lj.Close()
 }
 
 // Write 实现 io.Writer 接口
@@ -49,6 +85,13 @@ func newSizeAndTimeRollWriter(lj *lumberjack.Logger, filename string, compress b
 func (w *sizeAndTimeRollWriter) Write(p []byte) (n int, err error) {
 	w.mu.Lock()
 	defer w.mu.Unlock()
+
+	// Close 后拒绝写入：防止与 Close 内部的 compressWg.Wait() 产生竞争
+	// （否则此处可能触发 rotate → asyncCompress → compressWg.Add，
+	//  与 Close 的 Wait 形成 WaitGroup 误用）
+	if w.closed {
+		return 0, fmt.Errorf("zllog: writer is closed")
+	}
 
 	// 检查是否跨天（处理日志写入时刚好跨天的情况）
 	today := time.Now().Format("2006-01-02")
@@ -61,24 +104,30 @@ func (w *sizeAndTimeRollWriter) Write(p []byte) (n int, err error) {
 
 // runMidnightScheduler 零点调度器
 // 参考Logback: 精确计算到零点的时间，使用Timer等待
+// 通过 select 监听 stopCh 实现优雅退出
 func (w *sizeAndTimeRollWriter) runMidnightScheduler() {
+	defer w.schedulerWg.Done()
 	for {
 		// 计算距离下一个零点的精确时间
 		now := time.Now()
 		next := time.Date(now.Year(), now.Month(), now.Day()+1, 0, 0, 0, 0, now.Location())
 		duration := next.Sub(now)
 
-		// 等待到零点
+		// 等待到零点，或收到关闭信号
 		timer := time.NewTimer(duration)
-		<-timer.C
-
-		// 执行轮转
-		w.mu.Lock()
-		today := time.Now().Format("2006-01-02")
-		if today != w.currentDate {
-			w.rotate(today)
+		select {
+		case <-w.stopCh:
+			timer.Stop()
+			return
+		case <-timer.C:
+			// 执行轮转
+			w.mu.Lock()
+			today := time.Now().Format("2006-01-02")
+			if today != w.currentDate {
+				w.rotate(today)
+			}
+			w.mu.Unlock()
 		}
-		w.mu.Unlock()
 	}
 }
 
@@ -95,8 +144,8 @@ func (w *sizeAndTimeRollWriter) rotate(newDate string) {
 		if err := os.Rename(w.filename, backupName); err != nil {
 			fmt.Fprintf(os.Stderr, "[zllog] 重命名日志文件失败: %v\n", err)
 		} else if w.compress {
-			// 异步压缩
-			go compressLogFile(backupName)
+			// 异步压缩（受 compressSem 并发上限约束，受 compressWg 跟踪）
+			w.asyncCompress(backupName)
 		}
 	}
 
@@ -104,6 +153,24 @@ func (w *sizeAndTimeRollWriter) rotate(newDate string) {
 	w.currentDate = newDate
 
 	// 4. lumberjack 会在下次写入时自动创建新文件
+}
+
+// asyncCompress 在后台异步压缩备份文件
+// - 通过 compressSem 限制压缩任务并发数（避免高频轮转下 goroutine 无限堆积）
+// - 通过 compressWg 跟踪任务，供 Close() 等待收敛
+// - 若已在关闭流程中（stopCh 已关闭），新任务会被丢弃，避免阻塞 Close
+func (w *sizeAndTimeRollWriter) asyncCompress(backupName string) {
+	w.compressWg.Add(1)
+	go func() {
+		defer w.compressWg.Done()
+		select {
+		case w.compressSem <- struct{}{}:
+			defer func() { <-w.compressSem }()
+			compressLogFile(backupName)
+		case <-w.stopCh:
+			// 关闭中：放弃本次压缩，避免 Close 时阻塞在信号量上
+		}
+	}()
 }
 
 // generateBackupName 生成备份文件名
