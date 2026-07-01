@@ -306,3 +306,26 @@ func TestConcurrentGetSetLoggerNoPanic(t *testing.T) {
 		t.Fatal("并发读写 globalLoggerImpl 超时，疑似死锁")
 	}
 }
+
+// TestCloseConcurrentSafe 验证包级 Close 在并发/重复调用下安全（不 panic、不卡死）
+// 回归保护 P3-1：修复前并发 Close 对 fileWriter 读写无同步存在 data race
+func TestCloseConcurrentSafe(t *testing.T) {
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		var wg sync.WaitGroup
+		for i := 0; i < 20; i++ {
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				_ = Close() // 无论 fileWriter 是否为 nil、是否已关闭，都应安全返回
+			}()
+		}
+		wg.Wait()
+	}()
+	select {
+	case <-done:
+	case <-time.After(5 * time.Second):
+		t.Fatal("并发 Close 超时，疑似死锁")
+	}
+}

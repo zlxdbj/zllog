@@ -31,6 +31,8 @@ var (
 
 	// ✅ 全局 TraceID Provider（解耦追踪系统）
 	globalTraceIDProvider TraceIDProvider
+	// 保护 globalTraceIDProvider 读写，避免运行时注册与打日志并发产生 data race
+	traceProviderMu sync.RWMutex
 
 	// ✅ 全局 Logger 接口（支持自定义实现）
 	globalLoggerImpl Logger
@@ -45,6 +47,10 @@ var (
 	// ✅ 全局文件 writer（用于优雅关闭后台 goroutine 与文件句柄）
 	// 仅当文件 writer 实现 io.Closer 时保存（如 sizeAndTimeRollWriter / lumberjack.Logger）
 	fileWriter io.Closer
+
+	// Close() 的单次执行保证，避免并发 Close 对 fileWriter 的读写竞争
+	closeOnce sync.Once
+	closeErr  error
 )
 
 // ============================================================================
@@ -65,11 +71,15 @@ type TraceIDProvider interface {
 // RegisterTraceIDProvider 注册 trace_id 提供者
 // 可以在运行时动态注册不同的追踪系统
 func RegisterTraceIDProvider(provider TraceIDProvider) {
+	traceProviderMu.Lock()
+	defer traceProviderMu.Unlock()
 	globalTraceIDProvider = provider
 }
 
 // GetTraceIDProvider 获取当前注册的 trace_id 提供者
 func GetTraceIDProvider() TraceIDProvider {
+	traceProviderMu.RLock()
+	defer traceProviderMu.RUnlock()
 	return globalTraceIDProvider
 }
 
@@ -350,12 +360,13 @@ func InitLoggerFromFile(filename string) error {
 //	    // ... 业务逻辑
 //	}
 func Close() error {
-	if fileWriter == nil {
-		return nil
-	}
-	err := fileWriter.Close()
-	fileWriter = nil
-	return err
+	closeOnce.Do(func() {
+		if fileWriter != nil {
+			closeErr = fileWriter.Close()
+			fileWriter = nil
+		}
+	})
+	return closeErr
 }
 
 // parseLevel 解析日志级别字符串
@@ -452,8 +463,12 @@ func GetEnvName() string {
 // 3. 生成的 trace_id 符合 W3C Trace Context 标准（32位十六进制字符）
 func GetOrCreateTraceID(ctx context.Context) string {
 	// 1. 尝试从 context 获取 trace_id
-	if globalTraceIDProvider != nil {
-		if traceID := globalTraceIDProvider.GetTraceID(ctx); traceID != "" {
+	// （先取出 provider 再释放锁，避免持锁调用外部实现引发未知阻塞）
+	traceProviderMu.RLock()
+	provider := globalTraceIDProvider
+	traceProviderMu.RUnlock()
+	if provider != nil {
+		if traceID := provider.GetTraceID(ctx); traceID != "" {
 			return traceID
 		}
 	}

@@ -195,6 +195,8 @@ func (l *ZerologLogger) ErrorWithCode(ctx context.Context, module, message, erro
 }
 
 // Fatal logs a message at FATAL level and exits
+// 注意：内部使用 os.Exit 立即退出，不会执行 main 中的 defer（如 defer zllog.Close()），
+// 因此后台压缩任务可能被打断、文件未必刷盘。若需保证日志完整落盘，请在调用 Fatal 前手动 Close()。
 func (l *ZerologLogger) Fatal(ctx context.Context, module, message string, err error, fields ...Field) {
 	event := l.logger.Fatal()
 	if err != nil {
@@ -321,6 +323,8 @@ func (l *ZerologLogger) ErrorWithCodef(ctx context.Context, module, format strin
 }
 
 // Fatalf logs a formatted message at FATAL level and exits
+// 注意：内部使用 os.Exit 立即退出，不会执行 main 中的 defer（如 defer zllog.Close()），
+// 因此后台压缩任务可能被打断、文件未必刷盘。若需保证日志完整落盘，请在调用 Fatalf 前手动 Close()。
 func (l *ZerologLogger) Fatalf(ctx context.Context, module, format string, err error, args ...interface{}) {
 	message := fmt.Sprintf(format, args...)
 	event := l.logger.Fatal()
