@@ -736,6 +736,14 @@ require (
 
 ## 更新日志
 
+### v1.6.0 (2026-07-01)
+- ✨ **新增 Close() 优雅关闭**：释放后台 goroutine 与文件句柄，建议在 main 中 `defer zllog.Close()`
+- 🐛 **修复资源泄漏**：日志轮转后台 goroutine 与异步压缩任务现可优雅退出，不再泄漏
+- 🐛 **修复日志压缩失效**：开启 compress 时备份文件真正 gzip 压缩（此前文件名带 .gz 但内容未压缩）
+- 🐛 **修复并发 data race**：`globalLoggerImpl`、`globalTraceIDProvider`、`Close` 均加并发保护
+- 🐛 修复 Windows 下压缩后原日志文件残留问题
+- 🐛 修复 compressLogFile 中 defer 位置不当导致的潜在 nil panic
+
 ### v1.5.0 (2026-02-28)
 - ✨ **按大小+时间双策略轮转**：参考 Logback SizeAndTimeBasedRollingPolicy
   - 按大小：达到 `max_size` 时自动轮转（由 lumberjack 处理）
