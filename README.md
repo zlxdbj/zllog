@@ -756,7 +756,7 @@ require (
 
 ## 更新日志
 
-### v1.7.0 (未发布)
+### v1.7.0 (2026-12-15)
 - ✨ **新增 slog 适配器**（`adapter/slogadapter`）：把 Go 标准库 `log/slog` 的日志转交给 zllog，用于集成只接受 `*slog.Logger` 的第三方库
   - 级别、字段按原样翻译，日志带 trace_id，与业务日志格式一致
   - ERROR 级别下键名为 `err` / `error` 的属性记到 `error` 字段，其余错误作为普通字段保留，任何级别都不丢
