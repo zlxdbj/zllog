@@ -128,10 +128,14 @@ Go 语言的约定：下划线前缀目录会被 `go build ./...` 和 `go test .
 
 ### 适配器模式
 
-`adapter/gormadapter/` 展示了如何将第三方库的日志重定向到 zllog。这是推荐的模式，因为：
+`adapter/` 下的适配器把第三方库的日志重定向到 zllog。这是推荐的模式，因为：
 - 自动包含 trace_id
 - 统一日志格式
 - 便于追踪全链路
+
+现有适配器：
+- `adapter/gormadapter/`：GORM，入口 `gormadapter.NewGormLogger()`
+- `adapter/slogadapter/`：Go 标准库 `log/slog`，入口 `slog.New(slogadapter.New("module"))`，用于只接受 `*slog.Logger` 的第三方库
 
 ## 版本发布
 

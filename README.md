@@ -10,6 +10,7 @@
 - 📁 **智能配置**：自动检测服务名、环境，支持多种配置来源
 - 🔄 **日志轮转**：支持按大小和日期自动轮转、压缩（等保3合规）
 - 🎨 **多格式输出**：控制台彩色文本 + 文件 JSON 格式
+- 🔌 **第三方日志适配**：内置 GORM、`log/slog` 适配器，第三方库的日志也带 trace_id，与业务日志落到同一份文件
 - 🚀 **高性能**：零内存分配，适合高并发场景
 - 🌍 **环境感知**：根据环境自动调整配置
 
@@ -470,7 +471,26 @@ db, err := gorm.Open(mysql.Open(dsn), &gorm.Config{
 
 详见 `adapter/gormadapter/gorm.go`
 
-### Q6: 如何实现自定义 Logger？
+### Q6: 如何集成到使用 `log/slog` 的第三方库？
+
+很多第三方库只接受 `*slog.Logger`（slog 是 Go 标准库的日志接口，第三方库不可能依赖 zllog）。
+用 slogadapter 给它们一个“插头是 slog、出口是 zllog”的 logger，日志就会和业务日志落到同一个文件、同一套字段，并带 trace_id：
+
+```go
+import (
+    "log/slog"
+    "github.com/zlxdbj/zllog/adapter/slogadapter"
+)
+
+// "mcp_sdk" 即日志里的 module，用来区分日志来源
+logger := slog.New(slogadapter.New("mcp_sdk"))
+
+someThirdPartyLib.SetLogger(logger) // 第三方库内部打出的日志经 zllog 输出
+```
+
+详见 `adapter/slogadapter/slog.go`，可运行示例见 `_examples/slog_adapter`
+
+### Q7: 如何实现自定义 Logger？
 
 zllog 支持通过接口自定义日志实现，适用于以下场景：
 - 将日志发送到远程日志服务（如 ELK、Loki）
@@ -735,6 +755,12 @@ require (
 ---
 
 ## 更新日志
+
+### v1.7.0 (未发布)
+- ✨ **新增 slog 适配器**（`adapter/slogadapter`）：把 Go 标准库 `log/slog` 的日志转交给 zllog，用于集成只接受 `*slog.Logger` 的第三方库
+  - 级别、字段按原样翻译，日志带 trace_id，与业务日志格式一致
+  - ERROR 级别下键名为 `err` / `error` 的属性记到 `error` 字段，其余错误作为普通字段保留，任何级别都不丢
+  - 新增可运行示例 `_examples/slog_adapter`
 
 ### v1.6.0 (2026-07-01)
 - ✨ **新增 Close() 优雅关闭**：释放后台 goroutine 与文件句柄，建议在 main 中 `defer zllog.Close()`
